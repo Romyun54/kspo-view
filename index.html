@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KSPO 视角模拟器（非官方）</title>
+<style>
+  body { margin:0; overflow:hidden; background:#1b1712; font-family:sans-serif; }
+  #bar { position:fixed; top:10px; left:10px; color:#fff; }
+  button { padding:8px 12px; margin-right:8px; }
+  #compare { position:fixed; inset:0; z-index:2; background:#1b1712; color:#fff; padding:12px; overflow:auto; }
+  #compare[hidden] { display:none; }
+  #cards { display:flex; flex-wrap:wrap; gap:12px; margin-top:12px; }
+  .card { flex:1 1 260px; max-width:520px; line-height:1.6; }
+  .card img { width:100%; display:block; border:1px solid #555; }
+  #bar { right:10px; font-size:14px; line-height:1.8; pointer-events:none; }
+  #bar button, #bar select, #bar input, #bar label { pointer-events:auto; }
+  canvas { touch-action:none; }
+  #note { position:fixed; left:10px; right:10px; bottom:10px; color:#bbb; font-size:12px; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="bar"><button id="back">返回俯视图</button><span id="info">点任意看台或站区</span>
+<div style="margin-top:8px">
+  站区位置 <select id="row"><option value="-3.8">前排</option><option value="0" selected>中间</option><option value="3.8">后排</option></select>
+  你的身高 <input id="height" type="number" value="165" min="140" max="200" style="width:55px"> cm
+  拥挤程度 <select id="gap"><option value="0.75" selected>很挤</option><option value="1.2">宽松</option></select>
+  <label><input id="showCrowd" type="checkbox" checked> 显示观众</label>
+</div>
+<div id="visible" style="margin-top:8px"></div>
+<div style="margin-top:8px"><button id="add">加入对比</button><button id="open">查看对比（0）</button></div></div>
+<div id="note">非官方粉丝自制 · 尺寸和视角均为估算，仅供参考，以主办方公布为准</div>
+<div id="compare" hidden><button id="close">关闭对比</button><div id="cards"></div></div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ===== 1. 三件套：场景、相机、渲染器 =====
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b1712);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 500);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.5));
+
+// ===== 2. 画方块的小工具（单位：米） =====
+// x = 左右，y = 高低，z = 前后（负数朝主舞台）
+function box(w, h, d, color, x, y, z) {
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshLambertMaterial({ color }));
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  return mesh;
+}
+
+// ===== 3. 地板和舞台（尺寸是照示意图估的） =====
+box(70, 0.2, 75, 0x2b251d, 0, -0.1, 3);
+const STAGE_H = 1.8;
+const WHITE = 0xdddddd;
+const stageParts = [];
+stageParts.push(
+  box(40, STAGE_H, 12, WHITE, 0, STAGE_H/2, -20),   // 主舞台
+  box(4,  STAGE_H, 38, WHITE, 0, STAGE_H/2, 5),     // 延伸台
+  box(50, STAGE_H, 2.4, WHITE, 0, STAGE_H/2, 0));   // 横向通道
+const ring = new THREE.Mesh(                       // 半圆环形台
+  new THREE.RingGeometry(22.5, 25, 64, 1, Math.PI, Math.PI),
+  new THREE.MeshLambertMaterial({ color: WHITE }));
+ring.rotation.x = -Math.PI / 2;
+ring.position.y = STAGE_H;
+scene.add(ring);
+stageParts.push(ring);
+
+// 1.75米的小人，用来感受“到底看得多大”
+function person(x, z) {
+  box(0.5, 1.45, 0.3, 0xff4d6d, x, STAGE_H + 0.72, z);
+  box(0.3, 0.3, 0.3, 0xffd6c9, x, STAGE_H + 1.6, z);
+}
+person(0, 0);
+person(-3, -17);
+person(3, -17);
+
+// ===== 4. 可以点的区域 =====
+const clickable = [];
+function register(mesh, name, eye) {
+  mesh.userData = { name, eye };   // eye = 坐/站在这里时眼睛的位置
+  clickable.push(mesh);
+}
+
+// 4a. 内场站区（站姿眼高约1.55米）
+[['we', -13, -7], ['are', 13, -7], ['one', -10, 10], ['EXO', 10, 10]]
+.forEach(([name, x, z]) => {
+  const m = box(12, 0.1, 9, 0x4a7080, x, 0.05, z);
+  register(m, name + ' 站区', new THREE.Vector3(x, 1.55, z));
+});
+
+// 4b. 看台：用“角度 + 半径”摆成弧形，0度 = 正对舞台
+function section(num, deg, widthDeg, rInner, baseH, rows, rise, color) {
+  const a = THREE.MathUtils.degToRad(deg);
+  const point = (r, y) => new THREE.Vector3(r * Math.sin(a), y, r * Math.cos(a));
+  const mid = Math.floor(rows / 2);
+  const eye = point(rInner + mid, baseH + mid * rise + 1.2); // 中间排，坐姿
+
+  for (let i = 0; i < rows; i++) {          // 每一排比前一排高一点
+    const r = rInner + i;
+    const h = baseH + i * rise;
+    const w = r * THREE.MathUtils.degToRad(widthDeg) * 0.9;
+    const p = point(r, h / 2);
+    const m = box(w, h, 1, color, p.x, p.y, p.z);
+    m.rotation.y = a;
+    register(m, num + '区（中间排）', eye);
+  }
+}
+
+// 一层：1~15区
+const lower = { 1:108, 2:94, 3:80, 4:66, 5:42, 6:28, 7:14, 8:0,
+                9:-14, 10:-28, 11:-42, 12:-66, 13:-80, 14:-94, 15:-108 };
+for (const [num, deg] of Object.entries(lower)) {
+  const vip = num >= 5 && num <= 11;
+  section(num, deg, 13, 30, 1.5, 8, 0.45, vip ? 0x4a7080 : 0x9c735a);
+}
+// 二层：24~43区
+for (let i = 0; i < 10; i++) {
+  section(24 + i, 106 - i * 11.1, 10.5, 42, 9, 10, 0.65, 0x8a6650);
+  section(34 + i, -6 - i * 11.1, 10.5, 42, 9, 10, 0.65, 0x8a6650);
+}
+
+// ===== 5. 站区观众（第2课新增） =====
+// InstancedMesh：同一个形状一次画很多份，几百个人也不卡
+const zones = clickable.filter(m => m.userData.name.includes('站区'));
+const MAX = 1200;
+function crowdMesh(geometry, color) {
+  const m = new THREE.InstancedMesh(geometry, new THREE.MeshLambertMaterial({ color }), MAX);
+  scene.add(m);
+  return m;
+}
+const bodies = crowdMesh(new THREE.BoxGeometry(0.45, 1, 0.25), 0x3a3f4a);
+const heads  = crowdMesh(new THREE.SphereGeometry(0.12, 10, 8), 0x14100e);
+
+// 固定的“随机数”：每次打开，观众高矮都一样，方便对比
+const noise = n => { const v = Math.sin(n * 127.1) * 43758.5453; return v - Math.floor(v); };
+
+function drawCrowd(eye) {          // eye 是你的眼睛位置，你脚下那一小块不站人
+  const dummy = new THREE.Object3D();
+  let n = 0, id = 0;
+  for (const zone of zones) {
+    const c = zone.position;
+    let line = 0;
+    for (let z = c.z - 4.2; z <= c.z + 4.2; z += 0.7, line++) {
+      for (let x = c.x - 5.6 + (line % 2) * 0.37; x <= c.x + 5.6; x += Number(document.getElementById('gap').value)) {
+        id++;
+        if (eye && Math.hypot(x - eye.x, z - eye.z) < 0.6) continue;
+        const h = 1.55 + noise(id) * 0.23;          // 身高 1.55～1.78 米
+        dummy.position.set(x, (h - 0.25) / 2, z);
+        dummy.scale.set(1, h - 0.25, 1);
+        dummy.updateMatrix();
+        bodies.setMatrixAt(n, dummy.matrix);
+        dummy.position.set(x, h - 0.12, z);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        heads.setMatrixAt(n, dummy.matrix);
+        n++;
+      }
+    }
+  }
+  for (const m of [bodies, heads]) {
+    m.count = n;
+    m.instanceMatrix.needsUpdate = true;
+    m.computeBoundingSphere();
+    m.updateMatrixWorld();
+  }
+}
+
+// 能看到表演者多少？从眼睛向他身上的20个高度各发一条射线，数有几条没被挡住
+function visiblePercent(eye, x, z) {
+  scene.updateMatrixWorld();
+  const obstacles = [...stageParts, ...clickable];
+  if (bodies.visible) obstacles.push(bodies, heads);
+  const ray = new THREE.Raycaster();
+  let seen = 0;
+  for (let i = 0; i < 20; i++) {
+    const target = new THREE.Vector3(x, STAGE_H + 0.05 + i * 0.088, z);
+    const dir = target.clone().sub(eye);
+    ray.far = dir.length() - 0.3;
+    ray.set(eye, dir.normalize());
+    if (ray.intersectObjects(obstacles).length === 0) seen++;
+  }
+  return seen * 5;
+}
+
+// ===== 6. 切换视角 =====
+const info = document.getElementById('info');
+
+const visibleText = document.getElementById('visible');
+const rowSelect = document.getElementById('row');
+const heightInput = document.getElementById('height');
+const crowdBox = document.getElementById('showCrowd');
+let current = null;                 // 现在选中的区域
+
+function overview() {
+  current = null;
+  drawCrowd(null);
+  const zoom = Math.max(1, 1.2 / camera.aspect);   // 竖屏时离远一点
+  camera.position.set(0, 85 * zoom, 65 * zoom);
+  controls.enabled = true;
+  controls.target.set(0, 0, 3);
+  controls.update();
+  info.textContent = '点任意看台或站区';
+  visibleText.textContent = '';
+}
+
+function seatView(data) {
+  current = data;
+  const isFloor = data.name.includes('站区');
+  const eye = data.eye.clone();
+  if (isFloor) {
+    eye.z += Number(rowSelect.value);                  // 前排 / 中间 / 后排
+    eye.y = Number(heightInput.value) / 100 - 0.11;    // 眼睛比头顶低约11厘米
+  }
+  drawCrowd(eye);
+  controls.enabled = false;
+  camera.position.copy(eye);
+  if (isFloor) camera.lookAt(0, STAGE_H + 0.8, -17);
+  else camera.lookAt(0, 2.5, -8);
+  const dist = eye.distanceTo(new THREE.Vector3(0, 2.5, -20));
+  info.textContent = `${data.name} · 距主舞台约 ${Math.round(dist)} 米`;
+  visibleText.textContent =
+    `表演者可见程度：中央台 ${visiblePercent(eye, 0, 0)}% ｜ 主舞台 ${visiblePercent(eye, 3, -17)}%`;
+}
+
+// 改了选项，立刻重新画
+const refresh = () => {
+  bodies.visible = heads.visible = crowdBox.checked;
+  if (current) seatView(current);
+};
+rowSelect.onchange = heightInput.onchange = crowdBox.onchange = refresh;
+document.getElementById('gap').onchange = refresh;
+
+// ===== 7. 并排对比（第3课新增） =====
+const saved = [];                              // 存起来的视角，最多3个
+const panel = document.getElementById('compare');
+const openButton = document.getElementById('open');
+
+function snapshot() {                          // 给当前视角拍一张正方形“照片”
+  renderer.setSize(700, 700);
+  camera.aspect = 1;
+  camera.updateProjectionMatrix();
+  renderer.render(scene, camera);
+  const image = renderer.domElement.toDataURL('image/png');
+  renderer.setSize(innerWidth, innerHeight);   // 拍完恢复原样
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  return image;
+}
+
+function showCards() {
+  openButton.textContent = `查看对比（${saved.length}）`;
+  const cards = document.getElementById('cards');
+  cards.innerHTML = saved.length ? '' : '还没有内容：先点一个区域，再点“加入对比”。';
+  saved.forEach((item, i) => {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `<img src="${item.image}" alt=""><b>${item.title}</b><br>${item.detail}<br>${item.visible}<br>`;
+    const remove = document.createElement('button');
+    remove.textContent = '删除';
+    remove.onclick = () => { saved.splice(i, 1); showCards(); };
+    card.appendChild(remove);
+    cards.appendChild(card);
+  });
+}
+
+document.getElementById('add').onclick = () => {
+  if (!current) { info.textContent = '请先点一个看台或站区'; return; }
+  const isFloor = current.name.includes('站区');
+  const detail = isFloor
+    ? `${rowSelect.selectedOptions[0].text} · 身高${heightInput.value}cm · ${crowdBox.checked ? document.getElementById('gap').selectedOptions[0].text : '无观众'}`
+    : '坐姿 · 中间排 · 看台未模拟观众';
+  saved.push({ image: snapshot(), title: info.textContent, detail, visible: visibleText.textContent });
+  if (saved.length > 3) saved.shift();         // 超过3个，去掉最早的
+  showCards();
+};
+openButton.onclick = () => { showCards(); panel.hidden = false; };
+document.getElementById('close').onclick = () => { panel.hidden = true; };
+
+document.getElementById('back').onclick = overview;
+
+// 点击：从相机向鼠标位置发射一条“射线”，看它打中了谁
+const raycaster = new THREE.Raycaster();
+let downX = 0, downY = 0;
+renderer.domElement.addEventListener('pointerdown', e => { downX = e.clientX; downY = e.clientY; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return; // 拖动不算点击
+  const mouse = new THREE.Vector2(
+    (e.clientX / innerWidth) * 2 - 1,
+    -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(mouse, camera);
+  const hit = raycaster.intersectObjects(clickable)[0];
+  if (hit) seatView(hit.object.userData);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+overview();
+renderer.setAnimationLoop(() => renderer.render(scene, camera));
+</script>
+</body>
+</html>
